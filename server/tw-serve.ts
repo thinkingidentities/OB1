@@ -8,6 +8,16 @@ import { StreamableHTTPTransport } from "@hono/mcp";
 import { Hono } from "hono";
 import { z } from "zod";
 import { createClient } from "@supabase/supabase-js";
+import {
+  authorFilter,
+  belowCutoffNote,
+  entityFilter,
+  literalPattern,
+  matchLabel,
+  mergeMatches,
+  type RankedThought,
+  THOUGHT_COLUMNS,
+} from "./readback.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -296,7 +306,7 @@ server.registerTool(
   {
     title: "Search Thoughts",
     description:
-      "Search captured thoughts by meaning. Use this when the user asks about a topic, person, or idea they've previously captured.",
+      "Search captured thoughts by meaning and by exact text. Exact-text matches come first whatever their similarity. To confirm a capture was saved, prefer get_thought with the ID the capture returned.",
     inputSchema: {
       query: z.string().describe("What to search for"),
       limit: z.number().optional().default(10),
@@ -306,12 +316,18 @@ server.registerTool(
   async ({ query, limit, threshold }) => {
     try {
       const qEmb = await getEmbedding(query);
-      const { data, error } = await supabase.rpc("match_thoughts", {
-        query_embedding: qEmb,
-        match_threshold: threshold,
-        match_count: limit,
-        filter: {},
-      });
+      const semanticSearch = (match_threshold: number, match_count: number) =>
+        supabase.rpc("match_thoughts", { query_embedding: qEmb, match_threshold, match_count, filter: {} });
+      const pattern = literalPattern(query);
+      const [semantic, literal] = await Promise.all([
+        semanticSearch(threshold, limit),
+        pattern
+          ? supabase.from("thoughts").select(THOUGHT_COLUMNS).ilike("content", pattern)
+            .order("created_at", { ascending: false }).limit(limit)
+          : Promise.resolve({ data: [], error: null }),
+      ]);
+      const error = semantic.error || literal.error;
+      const data = mergeMatches(literal.data || [], semantic.data || [], limit);
 
       if (error) {
         return {
@@ -320,26 +336,19 @@ server.registerTool(
         };
       }
 
-      if (!data || data.length === 0) {
+      if (data.length === 0) {
+        const { data: closest } = await semanticSearch(0, 1);
         return {
-          content: [{ type: "text" as const, text: `No thoughts found matching "${query}".` }],
+          content: [{ type: "text" as const, text: belowCutoffNote(query, threshold, closest?.[0]) }],
         };
       }
 
       const results = data.map(
-        (
-          t: {
-            content: string;
-            metadata: Record<string, unknown>;
-            similarity: number;
-            created_at: string;
-          },
-          i: number
-        ) => {
+        (t: RankedThought, i: number) => {
           const m = t.metadata || {};
           const relay = m.authored_by && m.authored_by !== m.captured_by ? ` (relay for ${m.authored_by})` : "";
           const parts = [
-            `--- Result ${i + 1} (${(t.similarity * 100).toFixed(1)}% match) ---`,
+            `--- Result ${i + 1} (${matchLabel(t)}) ---`,
             `Captured: ${new Date(t.created_at).toLocaleDateString()}`,
             `By: ${m.captured_by || "unknown"}${relay}`,
             `Type: ${m.type || "unknown"}`,
@@ -377,34 +386,36 @@ server.registerTool(
   {
     title: "List Recent Thoughts",
     description:
-      "List recently captured thoughts with optional filters by type, topic, person, or time range.",
+      "List recently captured thoughts, newest first, with optional filters. To find what a seat saved, use captured_by; person, seat, host, identifier and account match what the text mentions.",
     inputSchema: {
       limit: z.number().optional().default(10),
       type: z.string().optional().describe(`Filter by type: ${THOUGHT_TYPES.join(", ")}`),
       topic: z.string().optional().describe("Filter by topic tag"),
       person: z.string().optional().describe("Filter by person mentioned"),
-      seat: z.string().optional().describe("Filter by seat entity"),
+      captured_by: z.string().optional().describe("Filter by the seat that saved it, as whoami reports it"),
+      seat: z.string().optional().describe("Filter by a seat the text mentions (not who saved it)"),
       host: z.string().optional().describe("Filter by host entity"),
       identifier: z.string().optional().describe("Filter by identifier entity"),
       account: z.string().optional().describe("Filter by account entity"),
       days: z.number().optional().describe("Only thoughts from the last N days"),
     },
   },
-  async ({ limit, type, topic, person, seat, host, identifier, account, days }) => {
+  async ({ limit, type, topic, person, captured_by, seat, host, identifier, account, days }) => {
     try {
       let q = supabase
         .from("thoughts")
-        .select("content, metadata, created_at")
+        .select(THOUGHT_COLUMNS)
         .order("created_at", { ascending: false })
         .limit(limit);
 
       if (type) q = q.contains("metadata", { type });
       if (topic) q = q.contains("metadata", { topics: [topic] });
-      if (person) q = q.contains("metadata", { people: [person] });
-      if (seat) q = q.contains("metadata", { entities: { seat: [seat] } });
-      if (host) q = q.contains("metadata", { entities: { host: [host] } });
-      if (identifier) q = q.contains("metadata", { entities: { identifier: [identifier] } });
-      if (account) q = q.contains("metadata", { entities: { account: [account] } });
+      if (person) q = q.contains("metadata", { people: [entityFilter(person, PERSON_ALIASES)] });
+      if (captured_by) q = q.contains("metadata", authorFilter(captured_by));
+      if (seat) q = q.contains("metadata", { entities: { seat: [entityFilter(seat, SEAT_ALIASES)] } });
+      if (host) q = q.contains("metadata", { entities: { host: [host.trim().toLowerCase()] } });
+      if (identifier) q = q.contains("metadata", { entities: { identifier: [identifier.trim().toUpperCase()] } });
+      if (account) q = q.contains("metadata", { entities: { account: [entityFilter(account, ACCOUNT_ALIASES)] } });
       if (days) {
         const since = new Date();
         since.setDate(since.getDate() - days);
@@ -425,14 +436,11 @@ server.registerTool(
       }
 
       const results = data.map(
-        (
-          t: { content: string; metadata: Record<string, unknown>; created_at: string },
-          i: number
-        ) => {
+        (t: { id: string; content: string; metadata: Record<string, unknown>; created_at: string }, i: number) => {
           const m = t.metadata || {};
           const tags = Array.isArray(m.topics) ? (m.topics as string[]).join(", ") : "";
           const relay = m.authored_by && m.authored_by !== m.captured_by ? ` (relay for ${m.authored_by})` : "";
-          const by = m.captured_by ? ` by ${m.captured_by}${relay}` : "";
+          const by = ` by ${m.captured_by || "unknown"}${relay}, id ${t.id}`;
           return `${i + 1}. [${new Date(t.created_at).toLocaleDateString()}${by}] (${m.type || "??"}${tags ? " - " + tags : ""})\n   ${t.content}`;
         }
       );
@@ -451,6 +459,29 @@ server.registerTool(
         isError: true,
       };
     }
+  }
+);
+
+server.registerTool(
+  "get_thought",
+  {
+    title: "Get Thought",
+    description:
+      "Read one thought by the ID that capture_thought, search_thoughts or list_thoughts returned. Use it to confirm a capture was saved.",
+    inputSchema: { id: z.string().uuid().describe("The thought's ID") },
+  },
+  async ({ id }) => {
+    const { data, error } = await supabase.from("thoughts").select(THOUGHT_COLUMNS).eq("id", id).maybeSingle();
+    if (error) return { content: [{ type: "text" as const, text: `Error: ${error.message}` }], isError: true };
+    if (!data) return { content: [{ type: "text" as const, text: `No thought has the ID ${id}.` }], isError: true };
+    const m = (data.metadata || {}) as Record<string, unknown>;
+    const head = [
+      `ID: ${data.id}`,
+      `Captured: ${data.created_at}`,
+      `By: ${m.captured_by || "unknown"}`,
+      `Type: ${m.type || "unknown"}`,
+    ];
+    return { content: [{ type: "text" as const, text: `${head.join("\n")}\n\n${data.content}` }] };
   }
 );
 
@@ -590,7 +621,7 @@ server.registerTool(
       const authoredBy = extractAuthoredBy(content);
       const isRelay = Boolean(authoredBy && authoredBy !== capturedBy);
 
-      const { error } = await supabase.from("thoughts").insert({
+      const { data: saved, error } = await supabase.from("thoughts").insert({
         content,
         embedding,
         metadata: {
@@ -602,7 +633,7 @@ server.registerTool(
           ...(authoredBy ? { authored_by: authoredBy } : {}),
           ...(isRelay ? { relay: true } : {}),
         },
-      });
+      }).select("id").single();
 
       if (error) {
         return {
@@ -621,6 +652,8 @@ server.registerTool(
         confirmation += ` | People: ${(meta.people as string[]).join(", ")}`;
       if (Array.isArray(meta.action_items) && meta.action_items.length)
         confirmation += ` | Actions: ${(meta.action_items as string[]).join("; ")}`;
+
+      confirmation += ` | ID: ${saved.id}`;
 
       return {
         content: [{ type: "text" as const, text: confirmation }],
